@@ -553,7 +553,10 @@ static PUBLIC_ACCESS_OFF: LazyLock<Regex> =
     LazyLock::new(|| rule_regex("config.tf-public-access-block"));
 static OPEN_CIDR: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-open-ingress"));
 static EGRESS_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)^[ \t]*type[ \t]*=[ \t]*"egress"[ \t]*(?:\r?$|#|//|/\*)"#).unwrap()
+    Regex::new(
+        r#"(?m)^[ \t]*type[ \t]*=[ \t]*"egress"[ \t]*(?:(?:/\*[^*]*\*/)[ \t]*)*(?:\r?$|#|//)"#,
+    )
+    .unwrap()
 });
 static PUBLIC_ACL: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-public-bucket"));
 // The `github` fields an outsider writes.
@@ -1051,6 +1054,8 @@ pub struct HclWalk {
 struct FileFacts {
     layout: Option<Layout>,
     docker: Option<DockerFacts>,
+    // Header positions of standalone security group rules whose complete type is "egress".
+    egress_rule_headers: Option<HashSet<usize>>,
 }
 
 #[derive(Default)]
@@ -1120,7 +1125,7 @@ impl HclWalk {
 
     /// Whether byte `at` (after a `walk_to` that returned true) is inside an `egress` block or
     /// a standalone security group rule whose `type` is `egress`.
-    fn in_egress(&self, src: &str) -> bool {
+    fn in_egress(&mut self, src: &str) -> bool {
         if self.open.iter().any(|&(s, e)| {
             let header = src[s..e].rsplit('}').next().unwrap_or("");
             let mut words = header.split_whitespace().map(|w| w.trim_matches('"'));
@@ -1132,18 +1137,13 @@ impl HclWalk {
         }) {
             return true;
         }
-        let Some(&(s, e)) = self.open.first() else {
+        let Some(&(header_start, _)) = self.open.first() else {
             return false;
         };
-        let header = src[s..e].trim();
-        let mut words = header.split_whitespace().map(|w| w.trim_matches('"'));
-        if words.next() != Some("resource") || words.next() != Some("aws_security_group_rule") {
-            return false;
-        }
-        let mut walk = HclWalk::default();
-        EGRESS_TYPE
-            .find_iter(src)
-            .any(|m| walk.block_at(src, m.start()) == Some(header))
+        self.facts
+            .egress_rule_headers
+            .get_or_insert_with(|| standalone_egress_headers(src))
+            .contains(&header_start)
     }
 
     /// Reads up to byte `at`; false when `at` is inside a comment, string or heredoc.
@@ -1227,6 +1227,26 @@ impl HclWalk {
         self.over_from = None;
         true
     }
+}
+
+/// Read standalone egress rules once. Matches arrive in source order, so the walk reads the
+/// file only once in total, including when the type follows the CIDR.
+fn standalone_egress_headers(src: &str) -> HashSet<usize> {
+    let mut walk = HclWalk::default();
+    let mut headers = HashSet::new();
+    for m in EGRESS_TYPE.find_iter(src) {
+        let Some(header) = walk.block_at(src, m.start()) else {
+            continue;
+        };
+        let mut words = header.split_whitespace().map(|w| w.trim_matches('"'));
+        if words.next() == Some("resource")
+            && words.next() == Some("aws_security_group_rule")
+            && let Some((header_start, _)) = walk.header
+        {
+            headers.insert(header_start);
+        }
+    }
+    headers
 }
 
 /// Whether the list that opens at `src[open]` holds `cidr` as one of its strings. Strings and
@@ -1340,8 +1360,8 @@ pub fn keep(file: &FileInfo, text: &Text, f: &Finding, hcl: &mut HclWalk) -> boo
                     "0.0.0.0/0"
                 };
                 hcl.in_code(text.src, start + m.start())
-                    && !hcl.in_egress(text.src)
                     && hcl_list_has(text.src, start + m.end() - 1, cidr)
+                    && !hcl.in_egress(text.src)
             })
         }
         "config.tf-public-bucket" => {
@@ -1807,14 +1827,21 @@ mod tests {
 
     #[test]
     fn hcl_walk_knows_security_group_rule_egress_before_or_after_cidr() {
-        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
+        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"commented\" {\n  type = \"egress\" /* direction */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"conditional\" {\n  type = \"egress\" /* direction */ == \"egress\" ? \"ingress\" : \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
         let offsets: Vec<usize> = OPEN_CIDR.find_iter(src).map(|m| m.start()).collect();
-        assert_eq!(offsets.len(), 4);
+        assert_eq!(offsets.len(), 6);
         let read = |walk: &mut HclWalk, at: usize| {
             let code = walk.in_code(src, at);
             (code, code && walk.in_egress(src))
         };
-        let want = [(true, true), (true, true), (true, false), (true, false)];
+        let want = [
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, false),
+            (true, true),
+            (true, false),
+        ];
         let mut walk = HclWalk::default();
         for (&at, want) in offsets.iter().zip(want) {
             assert_eq!(read(&mut walk, at), want, "{at}");
