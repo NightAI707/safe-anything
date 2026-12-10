@@ -553,9 +553,11 @@ static PUBLIC_ACCESS_OFF: LazyLock<Regex> =
     LazyLock::new(|| rule_regex("config.tf-public-access-block"));
 static OPEN_CIDR: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-open-ingress"));
 static EGRESS_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?m)^[ \t]*type[ \t]*=[ \t]*"egress"[ \t]*(?:(?:/\*[\s\S]*?\*/)[ \t]*)*(?:\r?$|#|//)"#,
-    )
+    let comment = r"/\*(?:[^*]|\*+[^*/])*\*+/";
+    let gap = format!(r"(?:[ \t]|{comment})*");
+    Regex::new(&format!(
+        r#"(?m)^{gap}(type){gap}={gap}"egress"{gap}(?:\r?$|#|//)"#
+    ))
     .unwrap()
 });
 static PUBLIC_ACL: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-public-bucket"));
@@ -1229,18 +1231,54 @@ impl HclWalk {
     }
 }
 
+fn next_hcl_header_word<'a>(header: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let b = header.as_bytes();
+    while *pos < b.len() {
+        match b[*pos] {
+            c if c.is_ascii_whitespace() => *pos += 1,
+            b'#' => *pos = header[*pos..].find('\n').map_or(b.len(), |n| *pos + n),
+            b'/' if b.get(*pos + 1) == Some(&b'/') => {
+                *pos = header[*pos..].find('\n').map_or(b.len(), |n| *pos + n);
+            }
+            b'/' if b.get(*pos + 1) == Some(&b'*') => {
+                *pos = header[*pos + 2..].find("*/").map_or(b.len(), |n| *pos + 2 + n + 2);
+            }
+            b'"' => {
+                let end = hcl_string_end(b, *pos);
+                let word = &header[*pos + 1..end];
+                *pos = if b.get(end) == Some(&b'"') { end + 1 } else { end };
+                return Some(word);
+            }
+            _ => {
+                let start = *pos;
+                while *pos < b.len() {
+                    match b[*pos] {
+                        c if c.is_ascii_whitespace() => break,
+                        b'#' | b'"' => break,
+                        b'/' if matches!(b.get(*pos + 1), Some(b'/' | b'*')) => break,
+                        _ => *pos += 1,
+                    }
+                }
+                return Some(&header[start..*pos]);
+            }
+        }
+    }
+    None
+}
+
 /// Read standalone egress rules once. Matches arrive in source order, so the walk reads the
 /// file only once in total, including when the type follows the CIDR.
 fn standalone_egress_headers(src: &str) -> HashSet<usize> {
     let mut walk = HclWalk::default();
     let mut headers = HashSet::new();
-    for m in EGRESS_TYPE.find_iter(src) {
-        let Some(header) = walk.block_at(src, m.start()) else {
+    for cap in EGRESS_TYPE.captures_iter(src) {
+        let type_start = cap.get(1).unwrap().start();
+        let Some(header) = walk.block_at(src, type_start) else {
             continue;
         };
-        let mut words = header.split_whitespace().map(|w| w.trim_matches('"'));
-        if words.next() == Some("resource")
-            && words.next() == Some("aws_security_group_rule")
+        let mut pos = 0;
+        if next_hcl_header_word(header, &mut pos) == Some("resource")
+            && next_hcl_header_word(header, &mut pos) == Some("aws_security_group_rule")
             && let Some((header_start, _)) = walk.header
         {
             headers.insert(header_start);
@@ -1827,9 +1865,9 @@ mod tests {
 
     #[test]
     fn hcl_walk_knows_security_group_rule_egress_before_or_after_cidr() {
-        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"commented\" {\n  type = \"egress\" /* direction */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"starred\" {\n  type = \"egress\" /* allow * outbound */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"conditional\" {\n  type = \"egress\" /* direction */ == \"egress\" ? \"ingress\" : \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
+        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"commented\" {\n  type = \"egress\" /* direction */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"starred\" {\n  type = \"egress\" /* allow * outbound */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"conditional\" {\n  type = \"egress\" /* direction */ == \"egress\" ? \"ingress\" : \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"token_comments\" {\n  /* dir */ type /* a */ = /* b */ \"egress\" /* c */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource /* direction */ \"aws_security_group_rule\" \"header_comment\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"two_comment_conditional\" {\n  type = \"egress\" /* x */ == \"egress\" ? \"ingress\" : \"egress\" /* y */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
         let offsets: Vec<usize> = OPEN_CIDR.find_iter(src).map(|m| m.start()).collect();
-        assert_eq!(offsets.len(), 7);
+        assert_eq!(offsets.len(), 10);
         let read = |walk: &mut HclWalk, at: usize| {
             let code = walk.in_code(src, at);
             (code, code && walk.in_egress(src))
@@ -1838,6 +1876,9 @@ mod tests {
             (true, true),
             (true, true),
             (true, false),
+            (true, false),
+            (true, true),
+            (true, true),
             (true, false),
             (true, true),
             (true, true),
