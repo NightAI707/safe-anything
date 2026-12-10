@@ -554,7 +554,7 @@ static PUBLIC_ACCESS_OFF: LazyLock<Regex> =
 static OPEN_CIDR: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-open-ingress"));
 static EGRESS_TYPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?m)^[ \t]*type[ \t]*=[ \t]*"egress"[ \t]*(?:(?:/\*[^*]*\*/)[ \t]*)*(?:\r?$|#|//)"#,
+        r#"(?m)^[ \t]*type[ \t]*=[ \t]*"egress"[ \t]*(?:(?:/\*[\s\S]*?\*/)[ \t]*)*(?:\r?$|#|//)"#,
     )
     .unwrap()
 });
@@ -1827,9 +1827,9 @@ mod tests {
 
     #[test]
     fn hcl_walk_knows_security_group_rule_egress_before_or_after_cidr() {
-        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"commented\" {\n  type = \"egress\" /* direction */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"conditional\" {\n  type = \"egress\" /* direction */ == \"egress\" ? \"ingress\" : \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
+        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"commented\" {\n  type = \"egress\" /* direction */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"starred\" {\n  type = \"egress\" /* allow * outbound */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"conditional\" {\n  type = \"egress\" /* direction */ == \"egress\" ? \"ingress\" : \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
         let offsets: Vec<usize> = OPEN_CIDR.find_iter(src).map(|m| m.start()).collect();
-        assert_eq!(offsets.len(), 6);
+        assert_eq!(offsets.len(), 7);
         let read = |walk: &mut HclWalk, at: usize| {
             let code = walk.in_code(src, at);
             (code, code && walk.in_egress(src))
@@ -1839,6 +1839,7 @@ mod tests {
             (true, true),
             (true, false),
             (true, false),
+            (true, true),
             (true, true),
             (true, false),
         ];
