@@ -47,3 +47,7 @@ resource "azurerm_storage_container" "private" {
   name                  = "private"
   container_access_type = "private"
 }
+resource "aws_security_group_rule" "all_out" {
+  type        = "egress"
+  cidr_blocks = ["0.0.0.0/0"]
+}
